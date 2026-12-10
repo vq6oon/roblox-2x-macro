@@ -1,0 +1,42 @@
+{
+  "mode": "safe_zone",
+  "anchor_x": 260,
+  "anchor_y": 187,
+  "search_radius_px": 75,
+  "safe_zone_box": {
+    "left": 0.11,
+    "top": 0.13,
+    "right": 0.76,
+    "bottom": 0.83
+  },
+  "click_jitter_radius_px": 5,
+  "click_interval_min_ms": 100,
+  "click_interval_max_ms": 200,
+  "click_hold_ms": 25,
+  "scan_interval_ms": 30,
+  "require_roblox_focus": true,
+  "target_window_keywords": [
+    "Roblox"
+  ],
+  "target_process_names": [
+    "RobloxPlayerBeta.exe",
+    "RobloxStudioBeta.exe",
+    "Windows10Universal.exe",
+    "ApplicationFrameHost.exe"
+  ],
+  "beep_feedback": true,
+  "hotkeys": {
+    "toggle": "h",
+    "calibrate": "k",
+    "quit": "backspace"
+  },
+  "detector": {
+    "require_yellow_hand": true,
+    "min_aspect_ratio": 0.55,
+    "max_aspect_ratio": 1.6,
+    "min_fill_ratio": 0.25,
+    "min_purple_area_at_576p": 1500,
+    "max_purple_area_at_576p": 12000,
+    "min_yellow_area_at_576p": 120
+  }
+}
