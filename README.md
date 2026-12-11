@@ -1,86 +1,91 @@
-# Snipe an Animal - Roblox 2x Training Macro
+# Throw for Baddies - Roblox Boost Macro (Linux / Wayland)
 
-[![CI](https://github.com/krispypasta/snipe-an-animal-roblox-2x-training-macro/actions/workflows/ci.yml/badge.svg)](https://github.com/krispypasta/snipe-an-animal-roblox-2x-training-macro/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
+Automated pixel-vision macro for **Throw for Baddies** on Roblox. It watches
+the playfield for the amber circular boost button and clicks it the moment it
+appears, so the 2x training boost is never missed.
 
-Automated Python vision macro for **Snipe an Animal** on Roblox. Walk to a training spot manually, start training, and toggle the macro on to click the floating purple `x2` training speed boost button with strict shape verification and small-radius click control.
-
----
-
-## Features
-
-- **Dual-Stage Target Verification**: Isolates 4-connected purple clusters, checks circular aspect ratio and scaled area bounds, and requires the yellow pointing hand icon inside the center so leaderboard headers and other purple UI elements are ignored.
-- **Safe-Zone & Local-ROI Modes**: Scans only the central playfield in `safe_zone` mode (excluding `Shop`, `Index`, `LEAVE`, `LUCKY SNIPE`, and `x2 RANGE`) or restricts detection to a calibrated radius in `local_roi` mode.
-- **Small Click Jitter**: Targets the detected button center within a configurable `5` px offset clamped inside the button bounding box.
-- **Humanized Interval**: Randomizes delay between `100` and `200` ms per click with a `25` ms Win32 `SendInput` hold.
-- **Process-Verified Auto-Pause**: Confirms the foreground window belongs to a Roblox executable (`RobloxPlayerBeta.exe`, `RobloxStudioBeta.exe`, `Windows10Universal.exe`, or `ApplicationFrameHost.exe` with `"Roblox"` in the title) before scanning or clicking.
-- **Global Hotkeys with Modifier Guard**: Ignores `Ctrl` and `Alt` combinations so OS and app shortcuts never toggle or exit the macro accidentally.
+Built for **Hyprland / Wayland** with the game running in **Sober** (Flatpak).
+No memory reads, no injection, no game-file modification — screen pixels in,
+mouse clicks out.
 
 ---
 
-## How It Works
+## What it targets
 
-```text
-[Roblox Focused?] --No--> [PAUSED - Roblox not focused]
-       |
-      Yes
-       v
-[Capture ROI via mss] --> [Purple Cluster + Yellow Hand Check]
-                                 |
-                    +------------+------------+
-                    |                         |
-                  Found                   Not Found
-                    |                         |
-                    v                         v
-     [Center + <=5px Jitter]         [Wait scan_interval_ms]
-                    |
-                    v
-    [Win32 SendInput Click] --> [Wait 100-200 ms]
+The boost button is a distinctive disc, measured from real captures at 1920x1080:
+
+| Property | Value |
+| :--- | :--- |
+| Shape | perfect circle, aspect ratio 1.00 |
+| Diameter | 128-132 px at 1080p |
+| Fill colour | amber, dominant RGB(245, 199, 86) |
+| Fill ratio over bbox | ~0.52 (ring with a hole, not a solid blob) |
+| White glyph inside | ~0.16 of bbox area (the pointing-hand icon) |
+| Spawn cadence | every ~11-13 seconds |
+
+Gold coins and HUD pills share the amber hue but have fill ratios of
+0.65-0.93 and essentially no white pixels, so the white-glyph test rejects
+them. The button also **moves** between spawns, which is why the macro scans
+the whole playfield instead of a fixed coordinate.
+
+---
+
+## Why this is a Linux port
+
+The upstream project targeted Windows (`SendInput`, `mss`, `pynput`, `winsound`).
+None of that exists here, and Wayland blocks the obvious replacements, so each
+layer was re-measured on this machine:
+
+| Layer | Windows original | This port | Why |
+| :--- | :--- | :--- | :--- |
+| Capture | `mss` | `grim` | Wayland has no X11 screen-read API |
+| Input | `SendInput` | raw `uinput` absolute pointer | see below |
+| Hotkeys | `pynput` | `/dev/input` reader | `pynput` is X11-only |
+| Window state | `user32` | `hyprctl` | Hyprland compositor queries |
+
+**The input problem.** `ydotool` looks like the obvious choice, but Hyprland's
+pointer acceleration corrupts its absolute coordinates — a request for
+`(400,300)` landed the cursor on `(801,601)`, roughly 2x. A private `uinput`
+device with `ABS_X`/`ABS_Y` axes is mapped 1:1 by libinput, so it bypasses
+acceleration entirely. Measured accuracy is a constant 1 px bias, compensated
+by `ABS_OFFSET` in `wayland_input.py`. Verified across the screen:
+
 ```
-
-1. Move your character to a training spot in **Snipe an Animal** and start training manually.
-2. Start the macro via `run_macro.bat`.
-3. Press `H` to start auto-clicking the `2x` purple boost button whenever it appears inside the scan region.
-
----
-
-## Project Structure
-
-```text
-macro-snipe-an-animal/
-├── .github/workflows/ci.yml   # Windows CI matrix (syntax check + unit tests)
-├── config.json                # Runtime configuration and hotkeys
-├── detector.py                # ROI calculation, cluster isolation, and button detection
-├── macro.py                   # Main loop, global hotkey listener, calibration, and CLI
-├── win_input.py               # Win32 SendInput, DPI awareness, and process focus guard
-├── test_macro.py              # Offline unit test suite (16 tests)
-├── requirements.txt           # Python dependencies (mss, numpy, pynput, pillow)
-├── run_macro.bat              # One-click launcher with automatic .venv setup
-└── LICENSE                    # MIT License
+req (100,100)   -> got (99,99)      err 1,1
+req (960,540)   -> got (959,539)    err 1,1
+req (1900,1060) -> got (1899,1059)  err 1,1
 ```
 
 ---
 
-## Quick Start
+## Requirements
 
-### Prerequisites
+- Hyprland (other wlroots compositors would need the `hyprctl` calls replaced)
+- `grim` for screen capture
+- `python-evdev` for the input device
+- Membership in the `input` group, and write access to `/dev/uinput`
 
-- Windows 10 or Windows 11
-- Python 3.10 or newer
-- Internet access on first launch to install packages from `requirements.txt`
+```bash
+sudo usermod -aG input "$USER"          # then log out and back in
+sudo modprobe uinput
+sudo chmod 660 /dev/uinput && sudo chgrp input /dev/uinput
+```
 
-### Run
+---
 
-Double-click `run_macro.bat`. On first launch it automatically creates `.venv`, installs dependencies, and starts `macro.py`.
+## Quick start
 
-To set up and run manually from a terminal:
+```bash
+./run_macro.sh --diagnose   # verify capture, input, and window detection
+./run_macro.sh              # start the macro (off by default)
+```
 
-```bat
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python.exe macro.py
+The launcher creates `.venv-linux` and installs dependencies on first run.
+To set it up manually:
+
+```bash
+uv venv .venv-linux
+uv pip install --python .venv-linux/bin/python -r requirements.txt
 ```
 
 ---
@@ -90,10 +95,24 @@ python -m venv .venv
 | Key | Action |
 | :--- | :--- |
 | `H` | Toggle macro ON / OFF |
-| `K` | Calibrate `anchor_x` / `anchor_y` to current cursor position and save to `config.json` |
-| `Backspace` | Stop and exit the macro |
+| `F8` | Stop and exit |
 
-Hotkeys are configurable under `"hotkeys"` in `config.json`.
+Hotkeys are read directly from the keyboard device, so they work even while
+the game has focus. `Backspace` is deliberately **not** the default quit key:
+in Roblox it drops equipped items.
+
+---
+
+## CLI
+
+| Flag | Purpose |
+| :--- | :--- |
+| `--diagnose` | Print capture / input / window / detection status and exit |
+| `--dry-run` | Detect and report without ever clicking |
+| `--once` | Stop after a single click |
+| `--start-on` | Start with the macro already enabled |
+| `--test-image PATH` | Run detection against a saved screenshot |
+| `--expect-none` | Invert the `--test-image` exit code (negative fixture) |
 
 ---
 
@@ -101,44 +120,73 @@ Hotkeys are configurable under `"hotkeys"` in `config.json`.
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `mode` | `"safe_zone"` | `"safe_zone"` scans central playfield; `"local_roi"` scans within `search_radius_px` around calibrated anchor |
-| `search_radius_px` | `75` | Local scan radius in pixels for `"local_roi"` mode |
-| `safe_zone_box` | `0.11, 0.13, 0.76, 0.83` | Normalized (`0.0`-`1.0`) window region scanned in `"safe_zone"` mode |
-| `click_jitter_radius_px` | `5` | Maximum random pixel offset around the detected center |
-| `click_interval_min_ms` | `100` | Minimum delay between clicks in milliseconds |
-| `click_interval_max_ms` | `200` | Maximum delay between clicks in milliseconds |
-| `click_hold_ms` | `25` | Left-button hold duration in milliseconds |
-| `require_roblox_focus` | `true` | Auto-pauses when Roblox is not the active foreground window |
+| `mode` | `"full"` | `"full"` scans `playfield_box`; `"local_roi"` scans around the anchor |
+| `playfield_box` | `0.02, 0.02, 0.98, 0.98` | Normalized region of the screen to scan |
+| `search_radius_px` | `110` | Radius for `"local_roi"` mode |
+| `click_jitter_radius_px` | `6` | Random offset from disc centre, clamped inside the disc |
+| `click_interval_min_ms` | `120` | Minimum delay between clicks |
+| `click_interval_max_ms` | `220` | Maximum delay between clicks |
+| `click_hold_ms` | `28` | Left-button hold duration |
+| `scan_interval_ms` | `40` | Delay between scans when nothing is found |
+| `require_game_focus` | `true` | Pause unless the game window is focused |
+| `target_window_class` | `org.vinegarhq.Sober` | Hyprland window class to look for |
+| `hotkeys.toggle` / `hotkeys.quit` | `h` / `f8` | Hotkey names (see `KEYCODES` in `macro.py`) |
+
+Detector thresholds live under `"detector"`. All area and size values are
+normalized to 1080p and rescaled automatically, so the defaults work at 720p
+and 1440p too.
 
 ---
 
-## Testing & Verification
+## Behaviour
 
-Run the offline unit test suite:
+1. Waits for `H`.
+2. Pauses automatically if the game window is not focused.
+3. Captures the playfield, looks for the disc (~70 ms per crop on this
+   machine, ~60 ms for the JPEG grab).
+4. On detection: jitters the click point a few pixels inside the disc, clicks
+   with a 28 ms hold, waits 120-220 ms, repeats.
+5. When the boost is already active the button is absent, so the macro simply
+   keeps scanning until the next spawn.
 
-```bat
-.venv\Scripts\python.exe -m unittest test_macro.py -v
+---
+
+## Testing
+
+```bash
+.venv-linux/bin/python -m unittest tests.test_linux_port -v
 ```
 
-Test detection on a static screenshot without launching the live clicker:
-
-```bat
-.venv\Scripts\python.exe macro.py --test-image path\to\screenshot.png
-.venv\Scripts\python.exe macro.py --test-image path\to\screenshot.png --mode local_roi --anchor 260 187
-```
+16 tests, all offline. Three use the real screenshots in `tests/fixtures/`
+(captured at 14:18, 14:49, and a live frame) and assert exactly one disc per
+frame at its measured centre. The rest cover rejection of coins, HUD pills,
+huge amber walls, glyph-less discs, scale invariance at 720p/1080p/1440p,
+ROI offsetting, jitter clamping, and config completeness.
 
 ---
 
 ## Troubleshooting
 
-- **Clicks do not register in Roblox**: If `RobloxPlayerBeta.exe` is running as Administrator, Windows UIPI blocks input from standard processes. Right-click `run_macro.bat` and select **Run as administrator**.
-- **`Backspace` drops held items**: In Roblox, `Backspace` also drops equipped tools. Change `"quit"` in `config.json` to `"f8"` or `"esc"` to avoid dropping items when exiting.
+- **`detection: not present`** — the button has not spawned yet; it appears
+  every ~11-13 s. Use `--diagnose` while it is on screen to confirm.
+- **`capture: FAIL`** — `grim` could not reach the compositor. The macro
+  fills in `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` automatically;
+  if it still fails, run `--diagnose` from a terminal inside your Hyprland
+  session.
+- **`cannot create uinput device`** — check `/dev/uinput` permissions and the
+  `input` group membership, then re-login.
+- **Hotkeys do nothing** — no readable keyboard was found; confirm group
+  membership with `--diagnose` output.
+- **Clicks land on the wrong spot** — verify the pointer offset by running
+  `--dry-run` and comparing the reported coordinates with the disc on screen.
 
 ---
 
 ## Disclaimer
 
-This project automates desktop mouse input using screen pixel analysis only and does not read or modify game memory. Use automation tools at your own discretion in accordance with game and platform rules.
+This project performs mouse input based purely on screen pixel analysis. It
+does not read or modify game memory or files. Use automation at your own
+discretion and in line with Roblox's terms of service.
 
 ## License
 

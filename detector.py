@@ -1,7 +1,24 @@
+"""Boost-disc detection for Throw for Baddies on Roblox.
+
+The macro targets one UI element: the amber/gold circular boost button that
+floats in the playfield and grants 2x training speed. Detection is pure pixel
+work -- no memory reads, no OCR.
+
+Disc signature measured from real captures (1920x1080):
+  * solid amber fill, dominant colour ~ RGB(245, 199, 86)
+  * amber ring with a hole: fill ratio over the tight bbox ~0.52
+  * white pointing-hand glyph inside, ~0.16 of the bbox area
+  * diameter 128-132 px at 1080p, aspect ratio exactly 1.00
+
+Gold coins and HUD pills share the amber hue but have fill 0.65-0.93 and
+almost no white pixels, so the white-glyph test is what separates them.
+"""
 from collections import deque
 from dataclasses import dataclass
-import math
+
 import numpy as np
+
+BASE_HEIGHT = 1080.0
 
 
 @dataclass
@@ -10,8 +27,8 @@ class DetectionResult:
     center_x: int = 0
     center_y: int = 0
     bbox: tuple[int, int, int, int] = (0, 0, 0, 0)
-    purple_pixels: int = 0
-    yellow_pixels: int = 0
+    disc_pixels: int = 0
+    white_pixels: int = 0
     score: float = 0.0
     reason: str = ""
 
@@ -36,275 +53,200 @@ def compute_roi(
     config: dict,
     mode_override: str | None = None,
 ) -> tuple[int, int, int, int] | None:
+    """Return the scan window in absolute screen coordinates."""
     fx, fy, fw, fh = frame_rect
     if fw <= 0 or fh <= 0:
         return None
 
-    mode = mode_override or config.get("mode", "safe_zone")
-    scale = max(0.4, fh / 576.0)
+    mode = mode_override or config.get("mode", "full")
+    box = config.get("playfield_box", {}) or {}
 
     if mode == "local_roi":
         ax = int(config.get("anchor_x", fx + fw // 2))
         ay = int(config.get("anchor_y", fy + fh // 2))
-        radius = max(20, int(config.get("search_radius_px", 75)))
-        pad = int(round(55 * scale))
-        half = radius + pad
-        roi = (ax - half, ay - half, half * 2, half * 2)
-        return clamp_rect(roi, frame_rect)
+        radius = max(40, int(config.get("search_radius_px", 110)))
+        side = radius * 2
+        return clamp_rect((ax - radius, ay - radius, side, side), frame_rect)
 
-    box = config.get("safe_zone_box", {})
-    left_f = float(box.get("left", 0.10))
-    top_f = float(box.get("top", 0.11))
-    right_f = float(box.get("right", 0.77))
-    bottom_f = float(box.get("bottom", 0.84))
+    left_f = max(0.0, min(0.95, float(box.get("left", 0.02))))
+    top_f = max(0.0, min(0.95, float(box.get("top", 0.02))))
+    right_f = max(left_f + 0.05, min(1.0, float(box.get("right", 1.0))))
+    bottom_f = max(top_f + 0.05, min(1.0, float(box.get("bottom", 1.0))))
 
-    x1 = fx + int(round(fw * max(0.0, min(0.95, left_f))))
-    y1 = fy + int(round(fh * max(0.0, min(0.95, top_f))))
-    x2 = fx + int(round(fw * max(left_f + 0.05, min(1.0, right_f))))
-    y2 = fy + int(round(fh * max(top_f + 0.05, min(1.0, bottom_f))))
+    x1 = fx + int(round(fw * left_f))
+    y1 = fy + int(round(fh * top_f))
+    x2 = fx + int(round(fw * right_f))
+    y2 = fy + int(round(fh * bottom_f))
     return clamp_rect((x1, y1, x2 - x1, y2 - y1), frame_rect)
 
 
-def _find_coarse_clusters(
-    mask: np.ndarray, cell: int
-) -> list[tuple[int, int, int, int, np.ndarray]]:
+def _connected_components(mask: np.ndarray, min_area: int) -> list[tuple[int, int, int, int, int]]:
+    """8-connected labelling. Returns (x1, y1, x2, y2, area) per blob."""
     h, w = mask.shape
-    if h < cell or w < cell:
-        if not mask.any():
-            return []
-        return [(0, 0, h, w, mask)]
-
-    gh = h // cell
-    gw = w // cell
-    trimmed = mask[: gh * cell, : gw * cell]
-    counts = trimmed.reshape(gh, cell, gw, cell).sum(axis=(1, 3))
-    min_cell_hits = max(2, (cell * cell) // 2)
-    active = counts >= min_cell_hits
-
-    if not active.any():
-        return []
-
-    visited = np.zeros_like(active, dtype=bool)
-    clusters: list[tuple[int, int, int, int, np.ndarray]] = []
-    ys, xs = np.where(active)
+    labels = np.zeros((h, w), dtype=bool)
+    out: list[tuple[int, int, int, int, int]] = []
+    ys, xs = np.where(mask)
 
     for sy, sx in zip(ys.tolist(), xs.tolist()):
-        if visited[sy, sx]:
+        if labels[sy, sx]:
             continue
-        visited[sy, sx] = True
-        q = deque([(sy, sx)])
-        comp_cells: list[tuple[int, int]] = []
-        min_y = max_y = sy
-        min_x = max_x = sx
+        labels[sy, sx] = True
+        queue = deque([(sy, sx)])
+        area = 0
+        y1 = y2 = sy
+        x1 = x2 = sx
 
-        while q:
-            cy, cx = q.popleft()
-            comp_cells.append((cy, cx))
-            if cy < min_y:
-                min_y = cy
-            if cy > max_y:
-                max_y = cy
-            if cx < min_x:
-                min_x = cx
-            if cx > max_x:
-                max_x = cx
+        while queue:
+            cy, cx = queue.popleft()
+            area += 1
+            if cy < y1:
+                y1 = cy
+            elif cy > y2:
+                y2 = cy
+            if cx < x1:
+                x1 = cx
+            elif cx > x2:
+                x2 = cx
 
-            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                ny = cy + dy
-                nx = cx + dx
-                if 0 <= ny < gh and 0 <= nx < gw and active[ny, nx] and not visited[ny, nx]:
-                    visited[ny, nx] = True
-                    q.append((ny, nx))
+            ylo = cy - 1 if cy > 0 else 0
+            yhi = cy + 2 if cy + 1 < h else h
+            xlo = cx - 1 if cx > 0 else 0
+            xhi = cx + 2 if cx + 1 < w else w
+            for ny in range(ylo, yhi):
+                row = mask[ny]
+                lrow = labels[ny]
+                for nx in range(xlo, xhi):
+                    if row[nx] and not lrow[nx]:
+                        lrow[nx] = True
+                        queue.append((ny, nx))
 
-        g_y1 = max(0, min_y - 1)
-        g_x1 = max(0, min_x - 1)
-        g_y2 = min(gh, max_y + 2)
-        g_x2 = min(gw, max_x + 2)
+        if area >= min_area:
+            out.append((x1, y1, x2, y2, area))
 
-        sub_grid = np.zeros((g_y2 - g_y1, g_x2 - g_x1), dtype=bool)
-        for cy, cx in comp_cells:
-            sub_grid[cy - g_y1, cx - g_x1] = True
-
-        # Expand 1 cell into non-active cells to recover circle rim without merging adjacent clusters
-        dilated = sub_grid.copy()
-        dilated[1:, :] |= sub_grid[:-1, :]
-        dilated[:-1, :] |= sub_grid[1:, :]
-        dilated[:, 1:] |= sub_grid[:, :-1]
-        dilated[:, :-1] |= sub_grid[:, 1:]
-        sub_active = active[g_y1:g_y2, g_x1:g_x2]
-        allowed_grid = sub_grid | (dilated & ~sub_active)
-
-        py1 = g_y1 * cell
-        px1 = g_x1 * cell
-        py2 = h if g_y2 == gh else g_y2 * cell
-        px2 = w if g_x2 == gw else g_x2 * cell
-
-        pix_allow = np.repeat(np.repeat(allowed_grid, cell, axis=0), cell, axis=1)
-        if py2 - py1 > pix_allow.shape[0] or px2 - px1 > pix_allow.shape[1]:
-            full_allow = np.zeros((py2 - py1, px2 - px1), dtype=bool)
-            ah = min(full_allow.shape[0], pix_allow.shape[0])
-            aw = min(full_allow.shape[1], pix_allow.shape[1])
-            full_allow[:ah, :aw] = pix_allow[:ah, :aw]
-            if py2 - py1 > ah:
-                full_allow[ah:, :aw] = full_allow[ah - 1 : ah, :aw]
-            if px2 - px1 > aw:
-                full_allow[:, aw:] = full_allow[:, aw - 1 : aw]
-            pix_allow = full_allow
-
-        sub_mask = mask[py1:py2, px1:px2] & pix_allow
-        clusters.append((py1, px1, py2, px2, sub_mask))
-
-    return clusters
+    return out
 
 
-def detect_purple_button_in_rgb(
-    rgb: np.ndarray,
-    roi_origin: tuple[int, int],
-    frame_height: int,
-    config: dict,
-    mode_override: str | None = None,
-    anchor_override: tuple[int, int] | None = None,
-    radius_override: int | None = None,
-) -> DetectionResult:
-    if rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.shape[0] < 8 or rgb.shape[1] < 8:
-        return DetectionResult(found=False, reason="ROI too small")
-
-    roi_x, roi_y = roi_origin
-    mode = mode_override or config.get("mode", "safe_zone")
-    det_cfg = config.get("detector", {})
-    scale = max(0.4, frame_height / 576.0)
-    area_scale = scale * scale
-
+def _gold_mask(rgb: np.ndarray, det_cfg: dict) -> np.ndarray:
     r = rgb[:, :, 0].astype(np.int16)
     g = rgb[:, :, 1].astype(np.int16)
     b = rgb[:, :, 2].astype(np.int16)
-
-    purple_mask = (
-        (r >= 100)
-        & (r <= 248)
-        & (g >= 30)
-        & (g <= 205)
-        & (b >= 145)
-        & (b <= 255)
-        & (b > r)
-        & (r > g)
-        & ((b - g) >= 45)
-        & ((b - r) >= 16)
+    return (
+        (r >= int(det_cfg.get("gold_min_red", 200)))
+        & (g >= int(det_cfg.get("gold_min_green", 145)))
+        & ((r - b) >= int(det_cfg.get("gold_min_blue_gap", 85)))
+        & ((g - b) >= int(det_cfg.get("gold_min_green_gap", 55)))
     )
 
-    total_purple = int(purple_mask.sum())
-    min_purple = int(round(float(det_cfg.get("min_purple_area_at_576p", 1500)) * area_scale))
-    max_purple = int(round(float(det_cfg.get("max_purple_area_at_576p", 12000)) * area_scale))
 
-    if total_purple < min_purple:
-        return DetectionResult(found=False, reason="Not enough purple pixels")
+def detect_boost_disc_in_rgb(
+    rgb: np.ndarray,
+    frame_height: int = 1080,
+    config: dict | None = None,
+    roi_origin: tuple[int, int] = (0, 0),
+    mode_override: str | None = None,
+) -> DetectionResult:
+    """Find the amber boost disc. Returned coordinates are absolute screen pixels."""
+    if rgb is None or rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.shape[0] < 16 or rgb.shape[1] < 16:
+        return DetectionResult(found=False, reason="ROI too small")
 
-    cell = max(3, int(round(4 * scale)))
-    clusters = _find_coarse_clusters(purple_mask, cell)
-    if not clusters:
-        return DetectionResult(found=False, reason="No solid purple cluster found")
+    cfg = config or {}
+    det_cfg = cfg.get("detector", {}) or {}
+    scale = max(0.4, float(frame_height) / BASE_HEIGHT)
+    area_scale = scale * scale
+    roi_x, roi_y = roi_origin
 
-    min_dim = max(20, int(round(40 * scale)))
-    max_dim = max(80, int(round(170 * scale)))
-    min_aspect = float(det_cfg.get("min_aspect_ratio", 0.55))
-    max_aspect = float(det_cfg.get("max_aspect_ratio", 1.60))
-    min_fill = float(det_cfg.get("min_fill_ratio", 0.25))
-    require_yellow = bool(det_cfg.get("require_yellow_hand", True))
-    min_yellow = int(round(float(det_cfg.get("min_yellow_area_at_576p", 120)) * area_scale))
+    gold = _gold_mask(rgb, det_cfg)
+    min_area = int(round(float(det_cfg.get("min_disc_area_at_1080p", 3200)) * area_scale))
+    if int(gold.sum()) < min_area:
+        return DetectionResult(found=False, reason="No amber region large enough")
 
-    anchor_x = int(anchor_override[0] if anchor_override is not None else config.get("anchor_x", 0))
-    anchor_y = int(anchor_override[1] if anchor_override is not None else config.get("anchor_y", 0))
-    search_radius = int(radius_override if radius_override is not None else config.get("search_radius_px", 75))
+    min_dim = int(round(float(det_cfg.get("min_minor_dim_at_1080p", 92)) * scale))
+    max_dim = int(round(float(det_cfg.get("max_major_dim_at_1080p", 186)) * scale))
+    min_aspect = float(det_cfg.get("min_aspect_ratio", 0.80))
+    max_aspect = float(det_cfg.get("max_aspect_ratio", 1.25))
+    min_fill = float(det_cfg.get("min_fill_ratio", 0.42))
+    max_fill = float(det_cfg.get("max_fill_ratio", 0.72))
+    min_white = float(det_cfg.get("min_white_ratio", 0.10))
+    max_white = float(det_cfg.get("max_white_ratio", 0.26))
+    min_cov = float(det_cfg.get("min_circle_coverage", 0.50))
+    max_cov = float(det_cfg.get("max_circle_coverage", 0.80))
+
+    blobs = _connected_components(gold, min_area)
+    if not blobs:
+        return DetectionResult(found=False, reason="No amber blob large enough")
 
     best: DetectionResult | None = None
-    last_reject = "No cluster passed validation"
+    last_reject = "No blob passed validation"
 
-    for py1, px1, py2, px2, sub_p in clusters:
-        p_count = int(sub_p.sum())
-        if p_count < min_purple or p_count > max_purple:
-            last_reject = f"Purple area ({p_count}) out of range [{min_purple}, {max_purple}]"
+    for x1, y1, x2, y2, area in blobs:
+        bw = x2 - x1 + 1
+        bh = y2 - y1 + 1
+        minor = min(bw, bh)
+        major = max(bw, bh)
+
+        if minor < min_dim or major > max_dim:
+            last_reject = f"Disc size ({bw}x{bh}) out of range"
             continue
 
-        pys, pxs = np.where(sub_p)
-        bx1 = int(pxs.min())
-        bx2 = int(pxs.max())
-        by1 = int(pys.min())
-        by2 = int(pys.max())
-
-        bw = bx2 - bx1 + 1
-        bh = by2 - by1 + 1
-        if bw < min_dim or bh < min_dim or bw > max_dim or bh > max_dim:
-            last_reject = f"Cluster size ({bw}x{bh}) out of range"
-            continue
-
-        aspect = bw / max(1, bh)
+        aspect = bw / float(bh)
         if aspect < min_aspect or aspect > max_aspect:
             last_reject = f"Aspect ratio ({aspect:.2f}) is not circular"
             continue
 
-        fill_ratio = p_count / float(bw * bh)
-        if fill_ratio < min_fill:
-            last_reject = f"Fill ratio ({fill_ratio:.2f}) too low"
+        fill = area / float(bw * bh)
+        if fill < min_fill or fill > max_fill:
+            last_reject = f"Fill ratio ({fill:.2f}) outside [{min_fill}, {max_fill}]"
             continue
 
-        # Slice exact tight bbox in ROI
-        gx1 = px1 + bx1
-        gy1 = py1 + by1
-        gx2 = px1 + bx2 + 1
-        gy2 = py1 + by2 + 1
+        sub = rgb[y1:y2 + 1, x1:x2 + 1].astype(np.int16)
+        sr, sg, sb = sub[:, :, 0], sub[:, :, 1], sub[:, :, 2]
+        white = (sr >= 195) & (sg >= 195) & (sb >= 195)
+        white_pixels = int(white.sum())
+        white_ratio = white_pixels / float(bw * bh)
 
-        sr = r[gy1:gy2, gx1:gx2]
-        sg = g[gy1:gy2, gx1:gx2]
-        sb = b[gy1:gy2, gx1:gx2]
+        if white_ratio < min_white:
+            last_reject = f"White glyph too small ({white_ratio:.3f} < {min_white})"
+            continue
+        if white_ratio > max_white:
+            last_reject = f"White glyph too dominant ({white_ratio:.3f} > {max_white})"
+            continue
 
-        yellow_mask = (
-            (sr >= 175)
-            & (sg >= 135)
-            & (sb <= 190)
-            & (sr >= sg - 10)
-            & ((sr - sb) >= 40)
-            & ((sg - sb) >= 20)
-        )
+        # Amber must hug an inscribed circle: kills rounded rectangles and pills.
+        yy, xx = np.mgrid[0:bh, 0:bw]
+        cy_f = (bh - 1) / 2.0
+        cx_f = (bw - 1) / 2.0
+        radius = min(cy_f, cx_f) * 0.92
+        inside = ((yy - cy_f) ** 2 + (xx - cx_f) ** 2) <= radius * radius
+        blob = gold[y1:y2 + 1, x1:x2 + 1]
+        coverage = float(blob[inside].mean())
+        if coverage < min_cov or coverage > max_cov:
+            last_reject = f"Inscribed-circle coverage ({coverage:.2f}) outside range"
+            continue
 
-        # Check inner 75% of bbox for yellow hand icon to avoid adjacent world yellow objects
-        pad_x = max(1, bw // 8)
-        pad_y = max(1, bh // 8)
-        inner_y = yellow_mask[pad_y : max(pad_y + 1, bh - pad_y), pad_x : max(pad_x + 1, bw - pad_x)]
-        y_count = int(inner_y.sum())
+        # Click point: geometric centre of the disc. The white glyph sits low in
+        # the circle, so its centroid is a biased target.
+        cx = roi_x + x1 + bw // 2
+        cy = roi_y + y1 + bh // 2
 
-        if require_yellow:
-            if y_count < min_yellow:
-                last_reject = f"Yellow icon too small ({y_count} < {min_yellow})"
-                continue
-            if y_count > p_count * 0.75:
-                last_reject = "Yellow area too dominant"
-                continue
-
-        # Compute centroid from isolated cluster purple + inner yellow
-        tight_purple = sub_p[by1 : by2 + 1, bx1 : bx2 + 1]
-        combined = tight_purple.copy()
-        combined[pad_y : max(pad_y + 1, bh - pad_y), pad_x : max(pad_x + 1, bw - pad_x)] |= inner_y
-        cys, cxs = np.where(combined)
-        cx = roi_x + gx1 + int(round(float(cxs.mean())))
-        cy = roi_y + gy1 + int(round(float(cys.mean())))
-
-        if mode == "local_roi":
-            dist = math.hypot(cx - anchor_x, cy - anchor_y)
-            if dist > search_radius:
-                last_reject = f"Outside local radius ({dist:.1f} > {search_radius}px)"
+        if (mode_override or cfg.get("mode", "full")) == "local_roi":
+            ax = int(cfg.get("anchor_x", cx))
+            ay = int(cfg.get("anchor_y", cy))
+            radius_px = int(cfg.get("search_radius_px", 110))
+            if float(np.hypot(cx - ax, cy - ay)) > radius_px:
+                last_reject = "Outside configured search radius"
                 continue
 
         aspect_penalty = abs(1.0 - aspect)
-        score = float(p_count) + (2.0 * y_count) - (aspect_penalty * 500.0)
+        score = float(area) * coverage * (1.0 + white_ratio * 3.0) - aspect_penalty * 4000.0
         if best is None or score > best.score:
             best = DetectionResult(
                 found=True,
                 center_x=cx,
                 center_y=cy,
-                bbox=(roi_x + gx1, roi_y + gy1, roi_x + gx2, roi_y + gy2),
-                purple_pixels=p_count,
-                yellow_pixels=y_count,
-                score=score,
+                bbox=(roi_x + x1, roi_y + y1, roi_x + x2 + 1, roi_y + y2 + 1),
+                disc_pixels=area,
+                white_pixels=white_pixels,
+                score=float(score),
                 reason="OK",
             )
 
@@ -313,63 +255,21 @@ def detect_purple_button_in_rgb(
     return DetectionResult(found=False, reason=last_reject)
 
 
-def grab_rgb(sct, roi: tuple[int, int, int, int]) -> np.ndarray:
-    left, top, width, height = roi
-    shot = sct.grab({"left": int(left), "top": int(top), "width": int(width), "height": int(height)})
-    return np.asarray(shot)[:, :, 2::-1]
-
-
-def detect_live(
-    sct,
+def detect_in_frame(
+    rgb: np.ndarray,
     frame_rect: tuple[int, int, int, int],
     config: dict,
+    mode_override: str | None = None,
 ) -> DetectionResult:
-    roi = compute_roi(frame_rect, config)
+    """Scan the configured region of a full frame."""
+    roi = compute_roi(frame_rect, config, mode_override=mode_override)
     if roi is None:
         return DetectionResult(found=False, reason="Invalid ROI")
-    rgb = grab_rgb(sct, roi)
-    return detect_purple_button_in_rgb(
-        rgb=rgb,
-        roi_origin=(roi[0], roi[1]),
+    x, y, w, h = roi
+    return detect_boost_disc_in_rgb(
+        rgb[y:y + h, x:x + w],
         frame_height=frame_rect[3],
         config=config,
+        roi_origin=(x, y),
+        mode_override=mode_override,
     )
-
-
-def is_point_in_safe_zone(
-    x: int,
-    y: int,
-    frame_rect: tuple[int, int, int, int],
-    config: dict,
-) -> bool:
-    roi = compute_roi(frame_rect, config, mode_override="safe_zone")
-    if roi is None:
-        return False
-    rx, ry, rw, rh = roi
-    return rx <= x < (rx + rw) and ry <= y < (ry + rh)
-
-
-def calibrate_near_cursor(
-    sct,
-    cursor_xy: tuple[int, int],
-    frame_rect: tuple[int, int, int, int],
-    config: dict,
-) -> tuple[bool, DetectionResult]:
-    cx, cy = cursor_xy
-    scale = max(0.4, frame_rect[3] / 576.0)
-    cal_radius = int(round(120 * scale))
-    half = cal_radius + int(round(55 * scale))
-    roi = clamp_rect((cx - half, cy - half, half * 2, half * 2), frame_rect)
-    if roi is None:
-        return False, DetectionResult(found=False, reason="Cursor outside window bounds")
-    rgb = grab_rgb(sct, roi)
-    res = detect_purple_button_in_rgb(
-        rgb=rgb,
-        roi_origin=(roi[0], roi[1]),
-        frame_height=frame_rect[3],
-        config=config,
-        mode_override="local_roi",
-        anchor_override=(cx, cy),
-        radius_override=cal_radius,
-    )
-    return res.found, res

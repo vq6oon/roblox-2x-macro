@@ -1,42 +1,44 @@
 {
-  "mode": "safe_zone",
-  "anchor_x": 260,
-  "anchor_y": 187,
-  "search_radius_px": 75,
-  "safe_zone_box": {
-    "left": 0.11,
-    "top": 0.13,
-    "right": 0.76,
-    "bottom": 0.83
+  "mode": "full",
+  "playfield_box": {
+    "left": 0.02,
+    "top": 0.02,
+    "right": 0.98,
+    "bottom": 0.98
   },
-  "click_jitter_radius_px": 5,
-  "click_interval_min_ms": 100,
-  "click_interval_max_ms": 200,
-  "click_hold_ms": 25,
-  "scan_interval_ms": 30,
-  "require_roblox_focus": true,
+  "search_radius_px": 110,
+  "anchor_x": 960,
+  "anchor_y": 540,
+  "click_jitter_radius_px": 6,
+  "click_interval_min_ms": 120,
+  "click_interval_max_ms": 220,
+  "click_hold_ms": 28,
+  "scan_interval_ms": 40,
+  "require_game_focus": true,
   "target_window_keywords": [
-    "Roblox"
+    "Sober"
   ],
-  "target_process_names": [
-    "RobloxPlayerBeta.exe",
-    "RobloxStudioBeta.exe",
-    "Windows10Universal.exe",
-    "ApplicationFrameHost.exe"
-  ],
+  "target_window_class": "org.vinegarhq.Sober",
   "beep_feedback": true,
   "hotkeys": {
     "toggle": "h",
-    "calibrate": "k",
-    "quit": "backspace"
+    "quit": "f8"
   },
   "detector": {
-    "require_yellow_hand": true,
-    "min_aspect_ratio": 0.55,
-    "max_aspect_ratio": 1.6,
-    "min_fill_ratio": 0.25,
-    "min_purple_area_at_576p": 1500,
-    "max_purple_area_at_576p": 12000,
-    "min_yellow_area_at_576p": 120
+    "gold_min_red": 200,
+    "gold_min_green": 145,
+    "gold_min_blue_gap": 85,
+    "gold_min_green_gap": 55,
+    "min_disc_area_at_1080p": 3200,
+    "min_minor_dim_at_1080p": 92,
+    "max_major_dim_at_1080p": 186,
+    "min_aspect_ratio": 0.80,
+    "max_aspect_ratio": 1.25,
+    "min_fill_ratio": 0.42,
+    "max_fill_ratio": 0.72,
+    "min_white_ratio": 0.10,
+    "max_white_ratio": 0.26,
+    "min_circle_coverage": 0.50,
+    "max_circle_coverage": 0.80
   }
 }
