@@ -2,13 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, adapt]
   pull_request:
-    branches: [main]
+    branches: [main, adapt]
 
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -24,10 +24,10 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install numpy pillow evdev
 
       - name: Syntax check
-        run: python -m py_compile detector.py macro.py win_input.py test_macro.py
+        run: python -m py_compile detector.py macro.py wayland_capture.py wayland_input.py
 
-      - name: Run unit tests
-        run: python -m unittest test_macro.py -v
+      - name: Run offline test suite
+        run: python -m unittest tests.test_linux_port -v

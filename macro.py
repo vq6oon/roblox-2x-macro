@@ -1,43 +1,43 @@
+"""Throw for Baddies - Roblox boost macro (Linux / Wayland edition).
+
+Watches the playfield for the amber "x2" boost disc and clicks it the moment
+it appears. Pure pixel detection: no memory reads, no injection.
+
+Hotkeys are read straight from /dev/input because pynput is X11-only and this
+target runs under Hyprland/Wayland inside Sober (Flatpak).
+"""
+from __future__ import annotations
+
 import argparse
+import glob
 import json
 import math
 import os
 from pathlib import Path
 import random
+import select
 import sys
 import tempfile
 import threading
 import time
 
-import mss
-from mss.exception import ScreenShotError
 import numpy as np
 from PIL import Image
-from pynput import keyboard
 
-from detector import (
-    calibrate_near_cursor,
-    clamp_rect,
-    compute_roi,
-    detect_live,
-    detect_purple_button_in_rgb,
-    is_point_in_safe_zone,
-)
-from win_input import (
-    beep_status,
-    click_at,
-    enable_dpi_awareness,
-    get_cursor_pos,
-    get_foreground_window_info,
-    get_virtual_screen_rect,
-    get_window_client_rect,
-    is_ctrl_or_alt_held,
-    is_key_physically_down,
-    is_target_window_active,
-)
+from detector import compute_roi, detect_boost_disc_in_rgb, detect_in_frame
+import wayland_capture as cap
+import wayland_input as winput
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+
+# Linux keycodes -> readable names for the hotkey config.
+KEYCODES = {
+    "h": 35, "k": 37, "f8": 66, "f9": 67, "esc": 1, "escape": 1,
+    "space": 57, "backspace": 14, "enter": 28, "tab": 15,
+    "1": 2, "2": 3, "3": 4, "4": 5, "5": 6,
+    "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+}
 
 
 def load_config(path: Path) -> dict:
@@ -61,57 +61,13 @@ def save_config(path: Path, config: dict) -> None:
         raise
 
 
-def _key_token(key) -> str:
-    vk = getattr(key, "vk", None)
-    if vk is not None:
-        return f"vk:{vk}"
-    name = getattr(key, "name", None)
-    if name:
-        return f"name:{name.lower()}"
-    char = getattr(key, "char", None)
-    if char:
-        return f"char:{char.lower()}"
-    return str(key)
-
-
-def _matches_hotkey(key, configured: str) -> bool:
-    target = configured.strip().lower()
-    name = getattr(key, "name", None)
-    if name and name.lower() == target:
-        return True
-
-    vk = getattr(key, "vk", None)
-    if target == "backspace":
-        return key == keyboard.Key.backspace or vk == 0x08
-    if target == "esc" or target == "escape":
-        return key == keyboard.Key.esc or vk == 0x1B
-    if len(target) == 1:
-        if ("a" <= target <= "z") or ("0" <= target <= "9"):
-            expected_vk = ord(target.upper())
-            if vk == expected_vk:
-                return True
-        char = getattr(key, "char", None)
-        return bool(char and char.lower() == target)
-    return False
-
-
-def _get_capture_frame_rect(hwnd: int) -> tuple[int, int, int, int]:
-    vrect = get_virtual_screen_rect()
-    if hwnd:
-        crect = get_window_client_rect(hwnd)
-        if crect is not None:
-            clamped = clamp_rect(crect, vrect)
-            if clamped is not None:
-                return clamped
-    return vrect
-
-
 def _jittered_point(
     cx: int,
     cy: int,
     bbox: tuple[int, int, int, int],
     jitter_radius: int,
 ) -> tuple[int, int]:
+    """Small random offset from center, clamped inside the disc bbox."""
     if jitter_radius <= 0:
         return cx, cy
     angle = random.uniform(0.0, 2.0 * math.pi)
@@ -119,275 +75,295 @@ def _jittered_point(
     tx = int(round(cx + math.cos(angle) * dist))
     ty = int(round(cy + math.sin(angle) * dist))
     x1, y1, x2, y2 = bbox
-    margin = 4 if (x2 - x1) > 12 and (y2 - y1) > 12 else 0
+    margin = 6 if (x2 - x1) > 30 and (y2 - y1) > 30 else 0
     tx = max(x1 + margin, min(x2 - 1 - margin, tx))
     ty = max(y1 + margin, min(y2 - 1 - margin, ty))
     return tx, ty
 
 
-def run_test_image(
-    image_path: Path,
-    config: dict,
-    mode_override: str | None = None,
-    anchor_override: tuple[int, int] | None = None,
-    expect_none: bool = False,
-) -> int:
-    img = Image.open(image_path).convert("RGB")
-    arr = np.asarray(img)
+def hotkey_code(name: str) -> int | None:
+    return KEYCODES.get(str(name).strip().lower())
+
+
+class HotkeyListener(threading.Thread):
+    """Reads key presses from every readable keyboard device."""
+
+    def __init__(self, toggle_name: str, quit_name: str, on_toggle, on_quit) -> None:
+        super().__init__(daemon=True)
+        self.toggle_code = hotkey_code(toggle_name)
+        self.quit_code = hotkey_code(quit_name)
+        self.on_toggle = on_toggle
+        self.on_quit = on_quit
+        self._stop = threading.Event()
+        self._devices: list = []
+        self.warnings: list[str] = []
+
+    def _open_devices(self) -> None:
+        import evdev
+        from evdev import ecodes as e
+        for path in sorted(glob.glob("/dev/input/event*")):
+            try:
+                dev = evdev.InputDevice(path)
+            except (OSError, PermissionError):
+                continue
+            caps = dev.capabilities(absinfo=False)
+            keys = caps.get(e.EV_KEY, [])
+            # Only real keyboards: must have letters and a function key.
+            if e.KEY_A in keys and e.KEY_SPACE in keys and e.KEY_F8 in keys:
+                name = dev.name or ""
+                if "ydotoold" in name or "macro" in name.lower():
+                    continue
+                self._devices.append(dev)
+        if not self._devices:
+            self.warnings.append(
+                "no readable keyboard found; hotkeys disabled. "
+                "Add your user to the 'input' group and re-login."
+            )
+
+    def run(self) -> None:
+        import evdev
+        from evdev import ecodes as e
+        self._open_devices()
+        while not self._stop.is_set() and self._devices:
+            try:
+                r, _, _ = select.select(self._devices, [], [], 0.25)
+            except (OSError, ValueError):
+                time.sleep(0.1)
+                self._devices = [d for d in self._devices if _device_ok(d)]
+                continue
+            for dev in r:
+                try:
+                    for event in dev.read():
+                        if event.type != e.EV_KEY or event.value != 1:
+                            continue
+                        if self.toggle_code is not None and event.code == self.toggle_code:
+                            self.on_toggle()
+                        elif self.quit_code is not None and event.code == self.quit_code:
+                            self.on_quit()
+                except OSError:
+                    self._devices = [d for d in self._devices if _device_ok(d)]
+
+    def stop(self) -> None:
+        self._stop.set()
+        for d in self._devices:
+            try:
+                d.close()
+            except OSError:
+                pass
+
+
+def _device_ok(dev) -> bool:
+    try:
+        return bool(dev.name)
+    except OSError:
+        return False
+
+
+def run_test_image(image_path: Path, config: dict, expect_none: bool = False) -> int:
+    """Offline detection check against a screenshot."""
+    arr = np.asarray(Image.open(image_path).convert("RGB"))
     h, w, _ = arr.shape
-    frame_rect = (0, 0, w, h)
-
-    test_cfg = dict(config)
-    if anchor_override is not None:
-        test_cfg["anchor_x"] = anchor_override[0]
-        test_cfg["anchor_y"] = anchor_override[1]
-
-    roi = compute_roi(frame_rect, test_cfg, mode_override=mode_override)
-    if roi is None:
-        print("ERROR: Invalid ROI")
-        return 1
-
-    rx, ry, rw, rh = roi
-    crop = arr[ry : ry + rh, rx : rx + rw]
-    res = detect_purple_button_in_rgb(
-        rgb=crop,
-        roi_origin=(rx, ry),
-        frame_height=h,
-        config=test_cfg,
-        mode_override=mode_override,
-    )
-
-    mode_used = mode_override or test_cfg.get("mode", "safe_zone")
-    print(f"Image : {image_path} ({w}x{h}) | mode={mode_used} | roi=({rx},{ry},{rw},{rh})")
+    res = detect_in_frame(arr, (0, 0, w, h), config)
+    print(f"Image : {image_path.name} ({w}x{h})")
     if res.found:
-        print(
-            f"FOUND : center=({res.center_x}, {res.center_y}) bbox={res.bbox} "
-            f"purple={res.purple_pixels} yellow={res.yellow_pixels} score={res.score:.1f}"
-        )
+        print(f"FOUND : center=({res.center_x}, {res.center_y}) bbox={res.bbox} "
+              f"disc={res.disc_pixels} white={res.white_pixels} score={res.score:.0f}")
         return 1 if expect_none else 0
     print(f"NOT FOUND : {res.reason}")
     return 0 if expect_none else 1
 
 
-def run_live_macro(config_path: Path, config: dict) -> int:
-    enable_dpi_awareness()
+def _diagnose(config: dict) -> int:
+    print("=== Backend diagnostics ===")
+    ok, msg = winput.order_backend_ok()
+    print(f"input      : {'OK' if ok else 'FAIL'} - {msg}")
+    rect = cap.screen_rect()
+    print(f"screen     : {rect}")
+    outs = cap.list_outputs()
+    for o in outs:
+        print(f"  output   : {o.name} {o.width}x{o.height} scale={o.scale} focused={o.focused}")
+    cls, title, ws = cap.active_window()
+    print(f"active window: class={cls!r} title={title!r} workspace={ws}")
+    target = str(config.get("target_window_class", "org.vinegarhq.Sober"))
+    win = cap.find_window_class(target)
+    print(f"game window : {'found' if win else 'NOT FOUND'} ({target})")
+    if win:
+        print(f"  on workspace {win.get('workspace', {}).get('id')}")
+    rgb = cap.grab_rgb()
+    if rgb is None:
+        print("capture    : FAIL (grim returned nothing)")
+        return 1
+    print(f"capture    : OK {rgb.shape}")
+    res = detect_in_frame(rgb, (rect[0], rect[1], rgb.shape[1], rgb.shape[0]), config)
+    print(f"detection  : {'FOUND at (%d,%d)' % (res.center_x, res.center_y) if res.found else 'not present - ' + res.reason}")
+    return 0
 
-    hotkeys = config.get("hotkeys", {})
+
+def run_live(
+    config_path: Path,
+    config: dict,
+    dry_run: bool = False,
+    once: bool = False,
+    start_active: bool = False,
+) -> int:
+    hotkeys = config.get("hotkeys", {}) or {}
     hk_toggle = str(hotkeys.get("toggle", "h"))
-    hk_calibrate = str(hotkeys.get("calibrate", "k"))
-    hk_quit = str(hotkeys.get("quit", "backspace"))
-
+    hk_quit = str(hotkeys.get("quit", "f8"))
     beep_on = bool(config.get("beep_feedback", True))
-    require_focus = bool(config.get("require_roblox_focus", True))
-    keywords = list(config.get("target_window_keywords", ["Roblox"]))
-    process_names = list(config.get("target_process_names", []))
-    jitter_r = int(config.get("click_jitter_radius_px", 5))
-    hold_ms = int(config.get("click_hold_ms", 25))
-    scan_ms = max(10, int(config.get("scan_interval_ms", 30)))
+    require_focus = bool(config.get("require_game_focus", True))
+    keywords = list(config.get("target_window_keywords", ["Sober"]))
+    target_class = str(config.get("target_window_class", "org.vinegarhq.Sober"))
+    jitter_r = int(config.get("click_jitter_radius_px", 6))
+    hold_ms = int(config.get("click_hold_ms", 28))
+    scan_ms = max(10, int(config.get("scan_interval_ms", 40)))
 
-    min_iv = int(config.get("click_interval_min_ms", config.get("click_interval_ms", 100)))
-    max_iv = int(config.get("click_interval_max_ms", max(min_iv, 200)))
+    min_iv = int(config.get("click_interval_min_ms", 120))
+    max_iv = int(config.get("click_interval_max_ms", 220))
     if max_iv < min_iv:
         min_iv, max_iv = max_iv, min_iv
 
-    state_lock = threading.Lock()
-    active = False
-    calibrate_event = threading.Event()
-    quit_event = threading.Event()
-    pressed_tokens: dict[str, tuple[int | None, float]] = {}
+    state = {"active": bool(dry_run or start_active), "quit": False, "toggle_hits": 0}
+    lock = threading.Lock()
 
-    def _prune_pressed_locked(now: float) -> None:
-        stale = [
-            tok
-            for tok, (vk, ts) in pressed_tokens.items()
-            if (vk is not None and not is_key_physically_down(vk))
-            or (vk is None and (now - ts) > 0.6)
-        ]
-        for tok in stale:
-            pressed_tokens.pop(tok, None)
+    def on_toggle() -> None:
+        with lock:
+            state["active"] = not state["active"]
+            on = state["active"]
+        winput.beep("on" if on else "off", beep_on)
+        print(f"\n[TOGGLE] Macro {'ON' if on else 'OFF'}", flush=True)
 
-    def on_press(key) -> bool | None:
-        nonlocal active
-        if is_ctrl_or_alt_held():
-            return None
+    def on_quit() -> None:
+        with lock:
+            state["quit"] = True
+        winput.beep("quit", beep_on)
+        print("\n[QUIT] stopping", flush=True)
 
-        tok = _key_token(key)
-        vk = getattr(key, "vk", None)
-        now = time.monotonic()
-        with state_lock:
-            _prune_pressed_locked(now)
-            if tok in pressed_tokens:
-                return None
-            pressed_tokens[tok] = (vk, now)
-
-        if _matches_hotkey(key, hk_quit):
-            quit_event.set()
-            beep_status("quit", beep_on)
-            return False
-
-        if _matches_hotkey(key, hk_toggle):
-            with state_lock:
-                active = not active
-                is_on = active
-            beep_status("on" if is_on else "off", beep_on)
-            print(f"\n[TOGGLE] Macro {'ON' if is_on else 'OFF'}")
-        elif _matches_hotkey(key, hk_calibrate):
-            calibrate_event.set()
-        return None
-
-    def on_release(key) -> None:
-        tok = _key_token(key)
-        with state_lock:
-            pressed_tokens.pop(tok, None)
-
-    print("=== Roblox Purple Button Macro ===")
-    print(f"Mode        : {config.get('mode', 'safe_zone')}")
-    print(f"Interval    : {min_iv}-{max_iv} ms | Click jitter: <= {jitter_r} px")
-    print(f"Auto-pause  : {'ON (Roblox focused)' if require_focus else 'OFF'}")
-    print(f"Hotkeys     : [{hk_toggle.upper()}] ON/OFF | [{hk_calibrate.upper()}] Calibrate | [{hk_quit.upper()}] Quit")
-    print("Initial     : [OFF]\n")
-
-    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener = HotkeyListener(hk_toggle, hk_quit, on_toggle, on_quit)
     listener.start()
+    time.sleep(0.3)
 
+    print("=== Throw for Baddies - boost macro (Wayland) ===")
+    print(f"Mode        : {config.get('mode', 'full')}")
+    print(f"Interval    : {min_iv}-{max_iv} ms | jitter <= {jitter_r} px | hold {hold_ms} ms")
+    print(f"Auto-pause  : {'ON (game must be focused)' if require_focus else 'OFF'}")
+    print(f"Dry run     : {'YES (no clicks)' if dry_run else 'no'}")
+    print(f"Hotkeys     : [{hk_toggle.upper()}] ON/OFF | [{hk_quit.upper()}] Quit")
+    for warning in listener.warnings:
+        print(f"[WARN] {warning}")
+    print(f"Initial     : [{'ON' if state['active'] else 'OFF'}]\n")
+
+    pointer = None
+    if not dry_run:
+        try:
+            rect = cap.screen_rect()
+            pointer = winput.AbsolutePointer(rect[2], rect[3])
+            pointer.open()
+        except winput.InputBackendError as exc:
+            print(f"[FATAL] {exc}")
+            listener.stop()
+            return 2
+
+    clicks = 0
+    armed = True  # a fresh disc may be clicked once we see it
     last_status = ""
-    click_count = 0
-    uipi_warned = False
+    last_action = 0.0
+    started = time.time()
+
+    def set_status(msg: str) -> None:
+        nonlocal last_status
+        if msg != last_status:
+            print(msg, flush=True)
+            last_status = msg
 
     try:
-        with mss.MSS() as sct:
-            while not quit_event.is_set():
-                with state_lock:
-                    _prune_pressed_locked(time.monotonic())
+        while not state["quit"]:
+            with lock:
+                active = state["active"]
+            if not active:
+                set_status(f"[OFF] press {hk_toggle.upper()} to start")
+                time.sleep(0.05)
+                continue
 
-                if calibrate_event.is_set():
-                    calibrate_event.clear()
-                    cx, cy = get_cursor_pos()
-                    hwnd, _ = get_foreground_window_info()
-                    rect = _get_capture_frame_rect(hwnd)
-                    try:
-                        found, cal_res = calibrate_near_cursor(sct, (cx, cy), rect, config)
-                    except ScreenShotError as exc:
-                        beep_status("calibrate_miss", beep_on)
-                        print(f"\n[CALIBRATION FAILED] Unable to read screen ({exc}).")
-                        last_status = ""
-                        continue
-                    if found:
-                        config["anchor_x"] = cal_res.center_x
-                        config["anchor_y"] = cal_res.center_y
-                        save_config(config_path, config)
-                        beep_status("calibrate_ok", beep_on)
-                        print(
-                            f"\n[CALIBRATION OK] Purple button found at ({cal_res.center_x}, {cal_res.center_y}) "
-                            f"(purple={cal_res.purple_pixels}, yellow={cal_res.yellow_pixels}). Saved to config.json."
-                        )
-                        if config.get("mode", "safe_zone") == "safe_zone" and not is_point_in_safe_zone(
-                            cal_res.center_x, cal_res.center_y, rect, config
-                        ):
-                            print(
-                                "[NOTE] Button position is outside safe_zone_box (protected HUD area). "
-                                "Switch 'mode' to 'local_roi' or adjust 'safe_zone_box' in config.json if it needs clicking."
-                            )
-                    else:
-                        config["anchor_x"] = cx
-                        config["anchor_y"] = cy
-                        save_config(config_path, config)
-                        beep_status("calibrate_miss", beep_on)
-                        print(
-                            f"\n[CALIBRATION] Anchor saved at ({cx}, {cy}), "
-                            f"but no purple button was visible under cursor ({cal_res.reason})."
-                        )
-                    last_status = ""
+            if require_focus and not cap.is_game_focused(target_class, keywords):
+                set_status("[PAUSED] game window not focused")
+                time.sleep(0.2)
+                continue
 
-                with state_lock:
-                    is_on = active
+            if time.time() - last_action < min_iv / 1000.0:
+                time.sleep(0.01)
+                continue
 
-                if not is_on:
-                    status = f"[OFF] Press {hk_toggle.upper()} to start"
-                    if status != last_status:
-                        print(status)
-                        last_status = status
-                    quit_event.wait(0.05)
-                    continue
+            rect = cap.screen_rect()
+            rgb = cap.grab_rgb()
+            if rgb is None:
+                set_status("[PAUSED] screen capture failed")
+                time.sleep(0.25)
+                continue
 
-                if require_focus and not is_target_window_active(keywords, process_names):
-                    status = "[PAUSED - Roblox not focused]"
-                    if status != last_status:
-                        print(status)
-                        last_status = status
-                    quit_event.wait(0.08)
-                    continue
+            res = detect_in_frame(rgb, (rect[0], rect[1], rgb.shape[1], rgb.shape[0]), config)
+            if not res.found:
+                was_armed = armed
+                armed = True  # disc gone: a new spawn may be clicked
+                if not was_armed:
+                    print("[RE-ARM] boost consumed, waiting for next spawn", flush=True)
+                set_status(f"[SEARCHING] {res.reason}")
+                time.sleep(scan_ms / 1000.0)
+                continue
 
-                hwnd, _ = get_foreground_window_info()
-                frame_rect = _get_capture_frame_rect(hwnd)
-                try:
-                    res = detect_live(sct, frame_rect, config)
-                except ScreenShotError:
-                    status = "[PAUSED - Waiting for screen access]"
-                    if status != last_status:
-                        print(status)
-                        last_status = status
-                    quit_event.wait(0.25)
-                    continue
+            if not armed:
+                # Same disc still on screen: already clicked, do not spam it.
+                set_status("[WAIT] boost already claimed")
+                time.sleep(scan_ms / 1000.0)
+                continue
 
-                if res.found:
-                    with state_lock:
-                        still_on = active
-                    if not still_on or (require_focus and not is_target_window_active(keywords, process_names)):
-                        continue
-                    tx, ty = _jittered_point(res.center_x, res.center_y, res.bbox, jitter_r)
-                    clicked = click_at(tx, ty, hold_ms=hold_ms)
-                    if not clicked:
-                        if not uipi_warned:
-                            print(
-                                "[WARNING] Click blocked by Windows UIPI. "
-                                "Run the macro as Administrator if Roblox runs as Administrator."
-                            )
-                            uipi_warned = True
-                        quit_event.wait(0.25)
-                        continue
-                    click_count += 1
-                    if last_status != "[ON - Clicking]":
-                        print(f"[ON - Clicking] target=({tx}, {ty}) total={click_count}")
-                        last_status = "[ON - Clicking]"
-                    wait_s = random.uniform(min_iv, max_iv) / 1000.0
-                    quit_event.wait(wait_s)
-                else:
-                    status = "[ON - Searching for purple button...]"
-                    if status != last_status:
-                        print(status)
-                        last_status = status
-                    quit_event.wait(scan_ms / 1000.0)
+            tx, ty = _jittered_point(res.center_x, res.center_y, res.bbox, jitter_r)
+            if dry_run:
+                set_status(f"[DRY] would click ({tx},{ty}) disc={res.bbox}")
+            else:
+                pointer.click_at(tx, ty, hold_ms=hold_ms)
+                clicks += 1
+                set_status(f"[CLICK] ({tx},{ty}) total={clicks}")
+                if once:
+                    print("[ONCE] single click done, stopping")
+                    armed = False
+                    break
+            armed = False
+            last_action = time.time()
+            time.sleep(random.uniform(min_iv, max_iv) / 1000.0)
+
+            if once and dry_run:
+                break
     except KeyboardInterrupt:
-        pass
+        print("\n[INTERRUPT] stopping")
     finally:
-        quit_event.set()
+        state["quit"] = True
         listener.stop()
-        print("\n[EXIT] Macro stopped cleanly.")
+        if pointer is not None:
+            pointer.close()
+        print(f"[EXIT] clicks={clicks} runtime={time.time() - started:.1f}s")
 
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Roblox Purple Button Macro")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="Path to config.json")
-    parser.add_argument("--test-image", type=Path, default=None, help="Run offline detection on an image file")
-    parser.add_argument("--mode", choices=["safe_zone", "local_roi"], default=None, help="Override mode during --test-image")
-    parser.add_argument("--anchor", type=int, nargs=2, metavar=("X", "Y"), default=None, help="Override anchor during --test-image")
-    parser.add_argument("--expect-none", action="store_true", help="Negative test: return 0 when no button is detected")
+    parser = argparse.ArgumentParser(description="Throw for Baddies boost macro (Wayland)")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--test-image", type=Path, default=None, help="run detection on a screenshot")
+    parser.add_argument("--expect-none", action="store_true", help="invert --test-image exit code")
+    parser.add_argument("--diagnose", action="store_true", help="check capture/input/window backends")
+    parser.add_argument("--dry-run", action="store_true", help="detect and report, never click")
+    parser.add_argument("--once", action="store_true", help="stop after the first click")
+    parser.add_argument("--start-on", action="store_true", help="start with the macro already enabled")
     args = parser.parse_args()
 
     config = load_config(args.config)
-    if args.test_image is not None:
-        return run_test_image(
-            image_path=args.test_image,
-            config=config,
-            mode_override=args.mode,
-            anchor_override=tuple(args.anchor) if args.anchor else None,
-            expect_none=args.expect_none,
-        )
 
-    return run_live_macro(args.config, config)
+    if args.test_image is not None:
+        return run_test_image(args.test_image, config, expect_none=args.expect_none)
+    if args.diagnose:
+        return _diagnose(config)
+
+    return run_live(args.config, config, dry_run=args.dry_run, once=args.once, start_active=args.start_on)
 
 
 if __name__ == "__main__":
