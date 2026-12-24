@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-23T23:55:00Z",
+  "title": "Design System: Boost Macro",
+  "extensions": {
+    "native": {
+      "platform": "Linux desktop",
+      "toolkit": "PySide6 / Qt Quick Controls Material",
+      "designLanguage": "Material Design 3",
+      "source": "gui/Main.qml",
+      "units": "Qt logical pixels",
+      "window": {
+        "defaultWidth": 1000,
+        "defaultHeight": 820,
+        "minimumWidth": 640,
+        "minimumHeight": 680
+      },
+      "theme": {
+        "default": "system",
+        "choices": [
+          "system",
+          "light",
+          "dark"
+        ],
+        "resolution": "System: freedesktop appearance portal and live settings signals, native Qt hints as fallback; explicit Light/Dark overrides.",
+        "palette": "Read-only Quickshell generated colors.json watch; readable desktop roles plus HCT Tonal Spot 2021 opposite-mode palette; amber/last-good fallback.",
+        "persistence": "QSettings roblox-2x-macro/BoostMacro, appearance and animationsEnabled keys",
+        "picker": "Header ThemePicker segmented pill: System/Light/Dark icons with labels at regular width, icon-only at compact width; primary/on-primary selected segment, tooltips, arrow-key focus, checked radio semantics, native Material Ripple."
+      },
+      "fontFallback": "Roboto requested, not bundled; Qt supplies the installed system fallback.",
+      "controlStates": "Qt Material owns ripple, hover, pressed, keyboard focus, disabled visuals, field outlines, and control elevation. ThemePicker uses native Material Ripple and focus styling inside its tonal segmented track. SoftwareSurface disables shader-backed elevation layers on software graphics only.",
+      "authoredAssets": "gui/icons/*.svg (boost, play, pause, stop, theme-system, theme-light, theme-dark); review PNGs are evidence, not shipped UI assets."
+    },
+    "breakpoints": [
+      {
+        "name": "compact-window",
+        "value": "800px",
+        "purpose": "window.width < 800: 20px outer margins, compact status, 132px icon-only theme picker; run grid remains two-column."
+      },
+      {
+        "name": "settings-grid",
+        "value": "700px",
+        "purpose": "SettingsPage.width < 700: detection/timing fields use two columns instead of three; not a window-width threshold."
+      }
+    ],
+    "motion": [
+      {
+        "name": "run-panel-tone",
+        "value": "180ms Easing.OutExpo",
+        "purpose": "ColorAnimation between container and primary-container, bound to bridge.active."
+      },
+      {
+        "name": "page-arrival",
+        "value": "240ms Easing.OutExpo",
+        "purpose": "Tab arrival opacity .45\u21921, horizontal \u00b110\u21920px and bounded blur .45\u21920 (blurMax 12). Hardware layer only during arrival; persistent safety controls unaffected."
+      },
+      {
+        "name": "palette-colors",
+        "value": "220ms Easing.OutCubic",
+        "purpose": "Paired Material role changes, including light/dark and live wallpaper updates; interruptible."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "Settings: Interface animations off",
+        "purpose": "Immediately settles authored page/color motion; retains native control feedback. Persisted in QSettings."
+      },
+      {
+        "name": "theme-picker-selection",
+        "value": "180ms Easing.OutCubic",
+        "purpose": "Selected segment fill fades within the tonal track; hover feedback uses 120ms OutCubic. Both apply immediately with interface animations off."
+      }
+    ]
+  },
+  "narrative": {
+    "northStar": "Native Material 3 desktop control",
+    "overview": "This is an Operate-mode Linux desktop interface, implemented with PySide6 and Qt Quick Controls Material. Run state and safety actions take priority over decoration.\n\nPreserve the native controls and wallpaper-derived tonal hierarchy, with amber as fallback. Do not translate the application into a web dashboard or a mobile layout.",
+    "keyCharacteristics": [
+      "Persistent run controls and hotkey footer.",
+      "One wallpaper-derived primary with semantic status colors; built-in amber without a valid desktop palette.",
+      "Scrollable page content and native interaction states."
+    ],
+    "dos": [
+      "Do use paired light/dark role tokens and portal-backed System appearance with native Qt fallback.",
+      "Do preserve the two-column run panel and scroll the page area.",
+      "Do retain native Material ripple, keyboard focus, disabled, and outlined-field behavior."
+    ],
+    "donts": [
+      "Don't add decorative charts, invented activity, imagery, or performance claims.",
+      "Don't replace native control states with browser CSS or a mobile layout.",
+      "Don't introduce raster UI assets; keep authored icons as SVG."
+    ]
+  }
+}

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 from PIL import Image
@@ -33,7 +34,7 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
 
 # Linux keycodes -> readable names for the hotkey config.
 KEYCODES = {
-    "h": 35, "k": 37, "f8": 66, "f9": 67, "esc": 1, "escape": 1,
+    "f6": 64, "h": 35, "k": 37, "f8": 66, "f9": 67, "esc": 1, "escape": 1,
     "space": 57, "backspace": 14, "enter": 28, "tab": 15,
     "1": 2, "2": 3, "3": 4, "4": 5, "5": 6,
     "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
@@ -94,7 +95,7 @@ class HotkeyListener(threading.Thread):
         self.quit_code = hotkey_code(quit_name)
         self.on_toggle = on_toggle
         self.on_quit = on_quit
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._devices: list = []
         self.warnings: list[str] = []
 
@@ -106,14 +107,21 @@ class HotkeyListener(threading.Thread):
                 dev = evdev.InputDevice(path)
             except (OSError, PermissionError):
                 continue
-            caps = dev.capabilities(absinfo=False)
+            try:
+                caps = dev.capabilities(absinfo=False)
+            except OSError:
+                dev.close()
+                continue
             keys = caps.get(e.EV_KEY, [])
             # Only real keyboards: must have letters and a function key.
             if e.KEY_A in keys and e.KEY_SPACE in keys and e.KEY_F8 in keys:
                 name = dev.name or ""
                 if "ydotoold" in name or "macro" in name.lower():
+                    dev.close()
                     continue
                 self._devices.append(dev)
+            else:
+                dev.close()
         if not self._devices:
             self.warnings.append(
                 "no readable keyboard found; hotkeys disabled. "
@@ -121,35 +129,37 @@ class HotkeyListener(threading.Thread):
             )
 
     def run(self) -> None:
-        import evdev
         from evdev import ecodes as e
-        self._open_devices()
-        while not self._stop.is_set() and self._devices:
-            try:
-                r, _, _ = select.select(self._devices, [], [], 0.25)
-            except (OSError, ValueError):
-                time.sleep(0.1)
-                self._devices = [d for d in self._devices if _device_ok(d)]
-                continue
-            for dev in r:
+        try:
+            self._open_devices()
+            while not self._stop_event.is_set() and self._devices:
                 try:
-                    for event in dev.read():
-                        if event.type != e.EV_KEY or event.value != 1:
-                            continue
-                        if self.toggle_code is not None and event.code == self.toggle_code:
-                            self.on_toggle()
-                        elif self.quit_code is not None and event.code == self.quit_code:
-                            self.on_quit()
-                except OSError:
+                    r, _, _ = select.select(self._devices, [], [], 0.25)
+                except (OSError, ValueError):
+                    self._stop_event.wait(0.1)
                     self._devices = [d for d in self._devices if _device_ok(d)]
+                    continue
+                for dev in r:
+                    try:
+                        for event in dev.read():
+                            if event.type != e.EV_KEY or event.value != 1:
+                                continue
+                            if self.toggle_code is not None and event.code == self.toggle_code:
+                                self.on_toggle()
+                            elif self.quit_code is not None and event.code == self.quit_code:
+                                self.on_quit()
+                    except OSError:
+                        self._devices = [d for d in self._devices if _device_ok(d)]
+        finally:
+            for dev in self._devices:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+            self._devices.clear()
 
     def stop(self) -> None:
-        self._stop.set()
-        for d in self._devices:
-            try:
-                d.close()
-            except OSError:
-                pass
+        self._stop_event.set()
 
 
 def _device_ok(dev) -> bool:
@@ -199,15 +209,53 @@ def _diagnose(config: dict) -> int:
     return 0
 
 
+class MacroControl:
+    """Thread-safe lifecycle shared by the CLI loop and desktop controller."""
+
+    def __init__(self, active: bool = False) -> None:
+        self._active = threading.Event()
+        self.stopped = threading.Event()
+        self._lock = threading.Lock()
+        self.set_active(active)
+
+    @property
+    def active(self) -> bool:
+        return self._active.is_set()
+
+    def set_active(self, active: bool) -> None:
+        with self._lock:
+            if active and not self.stopped.is_set():
+                self._active.set()
+            else:
+                self._active.clear()
+
+    def toggle(self) -> bool:
+        with self._lock:
+            if self._active.is_set() or self.stopped.is_set():
+                self._active.clear()
+            else:
+                self._active.set()
+            return self.active
+
+    def stop(self) -> None:
+        with self._lock:
+            self._active.clear()
+            self.stopped.set()
+
+
 def run_live(
     config_path: Path,
     config: dict,
     dry_run: bool = False,
     once: bool = False,
     start_active: bool = False,
+    *,
+    control: MacroControl | None = None,
+    on_event: Callable[[dict], None] | None = None,
+    listen_hotkeys: bool = True,
 ) -> int:
     hotkeys = config.get("hotkeys", {}) or {}
-    hk_toggle = str(hotkeys.get("toggle", "h"))
+    hk_toggle = str(hotkeys.get("toggle", "f6"))
     hk_quit = str(hotkeys.get("quit", "f8"))
     beep_on = bool(config.get("beep_feedback", True))
     require_focus = bool(config.get("require_game_focus", True))
@@ -222,25 +270,28 @@ def run_live(
     if max_iv < min_iv:
         min_iv, max_iv = max_iv, min_iv
 
-    state = {"active": bool(dry_run or start_active), "quit": False, "toggle_hits": 0}
-    lock = threading.Lock()
+    control = control if control is not None else MacroControl(dry_run or start_active)
+
+    def publish(kind: str, **values) -> None:
+        if on_event is not None:
+            on_event({"type": kind, **values})
 
     def on_toggle() -> None:
-        with lock:
-            state["active"] = not state["active"]
-            on = state["active"]
+        on = control.toggle()
         winput.beep("on" if on else "off", beep_on)
         print(f"\n[TOGGLE] Macro {'ON' if on else 'OFF'}", flush=True)
+        publish("active", active=on)
 
     def on_quit() -> None:
-        with lock:
-            state["quit"] = True
+        control.stop()
         winput.beep("quit", beep_on)
         print("\n[QUIT] stopping", flush=True)
 
-    listener = HotkeyListener(hk_toggle, hk_quit, on_toggle, on_quit)
-    listener.start()
-    time.sleep(0.3)
+    listener = None
+    if listen_hotkeys:
+        listener = HotkeyListener(hk_toggle, hk_quit, on_toggle, on_quit)
+        listener.start()
+        control.stopped.wait(0.3)
 
     print("=== Throw for Baddies - boost macro (Wayland) ===")
     print(f"Mode        : {config.get('mode', 'full')}")
@@ -248,22 +299,15 @@ def run_live(
     print(f"Auto-pause  : {'ON (game must be focused)' if require_focus else 'OFF'}")
     print(f"Dry run     : {'YES (no clicks)' if dry_run else 'no'}")
     print(f"Hotkeys     : [{hk_toggle.upper()}] ON/OFF | [{hk_quit.upper()}] Quit")
-    for warning in listener.warnings:
+    for warning in listener.warnings if listener is not None else []:
         print(f"[WARN] {warning}")
-    print(f"Initial     : [{'ON' if state['active'] else 'OFF'}]\n")
+        publish("warning", message=warning)
+    print(f"Initial     : [{'ON' if control.active else 'OFF'}]\n")
+    publish("active", active=control.active)
 
     pointer = None
-    if not dry_run:
-        try:
-            rect = cap.screen_rect()
-            pointer = winput.AbsolutePointer(rect[2], rect[3])
-            pointer.open()
-        except winput.InputBackendError as exc:
-            print(f"[FATAL] {exc}")
-            listener.stop()
-            return 2
-
     clicks = 0
+    detections = 0
     armed = True  # a fresh disc may be clicked once we see it
     last_status = ""
     last_action = 0.0
@@ -274,30 +318,45 @@ def run_live(
         if msg != last_status:
             print(msg, flush=True)
             last_status = msg
+            publish("status", status=msg.split("]", 1)[0].lstrip("[").lower(),
+                    message=msg, clicks=clicks, detections=detections)
 
     try:
-        while not state["quit"]:
-            with lock:
-                active = state["active"]
-            if not active:
+        if control.stopped.is_set():
+            return 0
+        if not dry_run:
+            try:
+                rect = cap.screen_rect()
+                pointer = winput.AbsolutePointer(rect[2], rect[3])
+                pointer.open()
+            except winput.InputBackendError as exc:
+                print(f"[FATAL] {exc}")
+                publish("error", message=str(exc))
+                return 2
+
+        while not control.stopped.is_set():
+            if not control.active:
                 set_status(f"[OFF] press {hk_toggle.upper()} to start")
-                time.sleep(0.05)
+                control.stopped.wait(0.05)
                 continue
 
             if require_focus and not cap.is_game_focused(target_class, keywords):
                 set_status("[PAUSED] game window not focused")
-                time.sleep(0.2)
+                control.stopped.wait(0.2)
                 continue
 
             if time.time() - last_action < min_iv / 1000.0:
-                time.sleep(0.01)
+                control.stopped.wait(0.01)
                 continue
 
             rect = cap.screen_rect()
             rgb = cap.grab_rgb()
+            # A capture may block. Never click a frame obtained before a pause/stop.
+            if control.stopped.is_set() or not control.active:
+                continue
             if rgb is None:
                 set_status("[PAUSED] screen capture failed")
-                time.sleep(0.25)
+                control.stopped.wait(0.25)
                 continue
 
             res = detect_in_frame(rgb, (rect[0], rect[1], rgb.shape[1], rgb.shape[0]), config)
@@ -307,16 +366,23 @@ def run_live(
                 if not was_armed:
                     print("[RE-ARM] boost consumed, waiting for next spawn", flush=True)
                 set_status(f"[SEARCHING] {res.reason}")
-                time.sleep(scan_ms / 1000.0)
+                control.stopped.wait(scan_ms / 1000.0)
                 continue
 
             if not armed:
                 # Same disc still on screen: already clicked, do not spam it.
                 set_status("[WAIT] boost already claimed")
-                time.sleep(scan_ms / 1000.0)
+                control.stopped.wait(scan_ms / 1000.0)
                 continue
 
             tx, ty = _jittered_point(res.center_x, res.center_y, res.bbox, jitter_r)
+            # The GUI may take focus during a capture; recheck before input.
+            if require_focus and not cap.is_game_focused(target_class, keywords):
+                set_status("[PAUSED] game window not focused")
+                continue
+            if control.stopped.is_set() or not control.active:
+                continue
+            detections += 1
             if dry_run:
                 set_status(f"[DRY] would click ({tx},{ty}) disc={res.bbox}")
             else:
@@ -329,18 +395,21 @@ def run_live(
                     break
             armed = False
             last_action = time.time()
-            time.sleep(random.uniform(min_iv, max_iv) / 1000.0)
+            control.stopped.wait(random.uniform(min_iv, max_iv) / 1000.0)
 
             if once and dry_run:
                 break
     except KeyboardInterrupt:
         print("\n[INTERRUPT] stopping")
     finally:
-        state["quit"] = True
-        listener.stop()
+        control.stop()
+        if listener is not None:
+            listener.stop()
         if pointer is not None:
             pointer.close()
         print(f"[EXIT] clicks={clicks} runtime={time.time() - started:.1f}s")
+        publish("finished", clicks=clicks, detections=detections,
+                runtime=time.time() - started)
 
     return 0
 

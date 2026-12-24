@@ -88,13 +88,82 @@ uv venv .venv-linux
 uv pip install --python .venv-linux/bin/python -r requirements.txt
 ```
 
+### Desktop GUI (Material Design 3)
+
+```bash
+./run_gui.sh             # open the desktop controller; macro starts OFF
+./run_gui.sh --dry-run   # preselect detection-only mode; still starts OFF
+```
+
+`./run_macro.sh --gui` opens the same interface. The existing CLI remains
+the default. The GUI launcher installs optional **PySide6 Essentials** and
+**materialyoucolor** into `.venv-linux` on first use; CLI-only installs need neither.
+Python 3.10+ and a working Qt Wayland desktop environment are required.
+
+- **Overview:** start, pause/resume, stop, click/detection counts, session time,
+  and the latest 200 activity messages (copy or clear the log).
+- **Settings:** scan mode/region, timing, jitter, game focus, sound feedback,
+  target window, and global hotkeys. Stop the session before editing. Starting
+  saves the form; invalid values are rejected. **Reload** discards form edits.
+- **Diagnostics:** read-only capture, compositor, window, and permission checks.
+  Unlike the CLI `--diagnose` input probe, these never move the pointer or click.
+- **Theme:** a segmented header picker offers System, Light, and Dark with
+  icons, tooltips, and keyboard focus. System follows the desktop appearance
+  portal, with native Qt as fallback.
+- **Dynamic colors:** follows Quickshell's generated wallpaper palette live,
+  including surfaces and filled actions. A matching light/dark pair is generated
+  so either override works. Without a valid palette, the GUI uses built-in amber;
+  incomplete updates retain the last valid colors.
+- **Motion:** short tab transitions with temporary blur on supported graphics,
+  plus animated theme/color changes. Turn off **Settings → Interface animations**
+  for immediate page and color changes. Native Material control feedback remains.
+
+Appearance and animation preferences are stored in Qt user settings, separately
+from `config.json`. Wallpaper colors are read from
+`${XDG_STATE_HOME:-~/.local/state}/quickshell/user/generated/colors.json`.
+The GUI only reads this file; it never changes the wallpaper or desktop theme.
+
+After starting, **switch focus back to Sober**. The default focus guard pauses
+the macro while this GUI or another window is focused. The toggle hotkey is
+ignored while the GUI is focused, so typing in settings cannot arm the macro.
+The quit hotkey still stops and closes the app. Closing during a capture waits
+for the background operation to finish; it does not start another click.
+
+Dry-run never creates an input device. Settings still use `config.json`, or a
+file selected with `--config PATH`; detector thresholds, playfield bounds, and
+additional JSON keys are preserved when the form is saved. Live capture and
+clicking still require the Wayland/input setup above; the GUI does not grant
+permissions automatically.
+
+Manual GUI dependency install:
+
+```bash
+uv pip install --python .venv-linux/bin/python -r requirements-gui.txt
+```
+
+### Find it with Super
+
+```bash
+python3 install_desktop.py
+```
+
+Registers **Boost Macro (Roblox)** in your user application menu. Press Super
+and search for **Boost Macro** or **Roblox**; no Hyprland keybind changes are needed.
+The entry opens the GUI with the macro **OFF**. `--dry-run` on the installer
+previews the entry without installing it (unlike GUI `--dry-run`, which selects
+detection-only mode).
+
+The entry is stored under `${XDG_DATA_HOME:-~/.local/share}/applications/`
+as `roblox-2x-macro.desktop` and points to this checkout. Re-run the installer
+after moving the repository.
+
 ---
 
 ## Hotkeys
 
 | Key | Action |
 | :--- | :--- |
-| `H` | Toggle macro ON / OFF |
+| `F6` | Toggle macro ON / OFF |
 | `F8` | Stop and exit |
 
 Hotkeys are read directly from the keyboard device, so they work even while
@@ -130,7 +199,7 @@ in Roblox it drops equipped items.
 | `scan_interval_ms` | `40` | Delay between scans when nothing is found |
 | `require_game_focus` | `true` | Pause unless the game window is focused |
 | `target_window_class` | `org.vinegarhq.Sober` | Hyprland window class to look for |
-| `hotkeys.toggle` / `hotkeys.quit` | `h` / `f8` | Hotkey names (see `KEYCODES` in `macro.py`) |
+| `hotkeys.toggle` / `hotkeys.quit` | `f6` / `f8` | Hotkey names (see `KEYCODES` in `macro.py`) |
 
 Detector thresholds live under `"detector"`. All area and size values are
 normalized to 1080p and rescaled automatically, so the defaults work at 720p
@@ -140,7 +209,7 @@ and 1440p too.
 
 ## Behaviour
 
-1. Waits for `H`.
+1. Waits for `F6`.
 2. Pauses automatically if the game window is not focused.
 3. Captures the playfield, looks for the disc (~70 ms per crop on this
    machine, ~60 ms for the JPEG grab).

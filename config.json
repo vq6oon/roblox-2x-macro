@@ -21,7 +21,7 @@
   "target_window_class": "org.vinegarhq.Sober",
   "beep_feedback": true,
   "hotkeys": {
-    "toggle": "h",
+    "toggle": "f6",
     "quit": "f8"
   },
   "detector": {
